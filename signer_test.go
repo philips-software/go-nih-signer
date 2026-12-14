@@ -178,7 +178,7 @@ func TestWithExtraHeader(t *testing.T) {
 		return
 	}
 
-	valid, err := signer.ValidateRequest(req)
+	valid, err := signer.ValidateRequest(req, extraHeader)
 	assert.Nil(t, err)
 	assert.True(t, valid)
 
@@ -187,7 +187,47 @@ func TestWithExtraHeader(t *testing.T) {
 	testReq.Header.Set(HeaderSignedDate, req.Header.Get(HeaderSignedDate))
 	testReq.Header.Set(extraHeader, extraValue)
 
-	valid, err = signer.ValidateRequest(testReq)
+	valid, err = signer.ValidateRequest(testReq, extraHeader)
 	assert.Nil(t, err)
 	assert.True(t, valid)
+}
+
+// TestSignedHeadersSwapAttack verifies the fix for the SignedHeaders-swap
+// vulnerability: an attacker who captures a signed request must not be
+// able to replay its signature against a different request by renaming
+// which header the SignedHeaders list claims carries the signed content.
+// See docs/nih-signer-signedheaders-swap.
+func TestSignedHeadersSwapAttack(t *testing.T) {
+	key, secret := "victim-shared-key", "victim-shared-secret"
+	server, _ := NewWithPrefixAndNowFunc(key, secret, "", fixedTime, SignBody())
+	client, _ := NewWithPrefixAndNowFunc(key, secret, "", fixedTime, SignBody())
+
+	legitBody := `{"action":"read","amount":1}`
+	legit, _ := http.NewRequest("POST", "https://api.example/v1/thing", strings.NewReader(legitBody))
+	err := client.SignRequest(legit)
+	if !assert.Nil(t, err) {
+		return
+	}
+
+	valid, err := server.ValidateRequest(legit)
+	assert.Nil(t, err)
+	assert.True(t, valid, "legitimately signed request must still validate")
+
+	authHeader := legit.Header.Get(HeaderAuthorization)
+	comps := strings.Split(authHeader, ";")
+	receivedSignature := strings.TrimPrefix(comps[3], "Signature:")
+
+	// Attacker: different method, different (forged) body. The original
+	// signed body is smuggled into an arbitrary header ("X-Carry") and
+	// SignedHeaders is rewritten to name that header instead of "body",
+	// while reusing the captured signature.
+	forgedBody := `{"action":"delete","amount":999999}`
+	attack, _ := http.NewRequest("DELETE", "https://api.example/v1/thing", strings.NewReader(forgedBody))
+	attack.Header.Set(HeaderSignedDate, legit.Header.Get(HeaderSignedDate))
+	attack.Header.Set("X-Carry", legitBody)
+	attack.Header.Set(HeaderAuthorization, "HmacSHA256;Credential:"+key+";SignedHeaders:SignedDate,X-Carry;Signature:"+receivedSignature)
+
+	valid, err = server.ValidateRequest(attack)
+	assert.False(t, valid, "forged request with swapped SignedHeaders must not validate")
+	assert.Equal(t, ErrInvalidSignature, err)
 }

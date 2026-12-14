@@ -155,6 +155,29 @@ type Signer struct {
 func (s *Signer) SignRequest(request *http.Request, withHeaders ...string) error {
 	signTime := s.nowFunc().UTC().Format(TimeFormat)
 
+	signParts := s.expectedSignParts(request, withHeaders...)
+	signature, err := s.generateSignature(signTime, signParts, request)
+	if err != nil {
+		return err
+	}
+
+	signedHeaders := strings.Join(signParts, ",")
+	authorization := AlgorithmName + ";" +
+		"Credential:" + s.sharedKey + ";" +
+		"SignedHeaders:" + signedHeaders + ";" +
+		"Signature:" + signature
+
+	request.Header.Set(HeaderSignedDate, signTime)
+	request.Header.Set(HeaderAuthorization, authorization)
+	return nil
+}
+
+// expectedSignParts computes, from this Signer's own configuration, the
+// ordered list of parts that must be covered by the signature. This must
+// never be derived from untrusted request data (such as the SignedHeaders
+// field of an incoming Authorization header), since that would let an
+// attacker choose which parts of a request the signature actually protects.
+func (s *Signer) expectedSignParts(request *http.Request, withHeaders ...string) []string {
 	signParts := []string{HeaderSignedDate}
 	signHeaders := append(withHeaders, s.signHeaders...)
 	for _, header := range signHeaders {
@@ -171,20 +194,7 @@ func (s *Signer) SignRequest(request *http.Request, withHeaders ...string) error
 	if s.signBody {
 		signParts = append(signParts, "body")
 	}
-	signature, err := s.generateSignature(signTime, signParts, request)
-	if err != nil {
-		return err
-	}
-
-	signedHeaders := strings.Join(signParts, ",")
-	authorization := AlgorithmName + ";" +
-		"Credential:" + s.sharedKey + ";" +
-		"SignedHeaders:" + signedHeaders + ";" +
-		"Signature:" + signature
-
-	request.Header.Set(HeaderSignedDate, signTime)
-	request.Header.Set(HeaderAuthorization, authorization)
-	return nil
+	return signParts
 }
 
 func (s *Signer) generateSignature(signTime string, signParts []string, request *http.Request) (string, error) {
@@ -224,8 +234,10 @@ func (s *Signer) generateSignature(signTime string, signParts []string, request 
 	return signature, nil
 }
 
-// ValidateRequest validates a previously signed request
-func (s *Signer) ValidateRequest(request *http.Request) (bool, error) {
+// ValidateRequest validates a previously signed request. withHeaders must
+// match the extra headers (if any) passed to the corresponding SignRequest
+// call, since ValidateRequest has no other way to learn about them.
+func (s *Signer) ValidateRequest(request *http.Request, withHeaders ...string) (bool, error) {
 	signature := request.Header.Get(HeaderAuthorization)
 	signedDate := request.Header.Get(HeaderSignedDate)
 
@@ -237,7 +249,19 @@ func (s *Signer) ValidateRequest(request *http.Request) (bool, error) {
 	if credential != s.sharedKey {
 		return false, ErrInvalidCredential
 	}
-	signParts := strings.Split(strings.TrimPrefix(comps[2], "SignedHeaders:"), ",")
+
+	// The set of parts covered by the signature is determined solely by
+	// this Signer's own configuration, never by the SignedHeaders value
+	// on the incoming request: that value is attacker controlled, and
+	// trusting it lets an attacker rename which header carries signed
+	// content, or drop mandatory parts (body/method/param) from the
+	// signed set entirely while keeping a previously captured signature
+	// valid.
+	signParts := s.expectedSignParts(request, withHeaders...)
+	receivedSignedHeaders := strings.TrimPrefix(comps[2], "SignedHeaders:")
+	if receivedSignedHeaders != strings.Join(signParts, ",") {
+		return false, ErrInvalidSignature
+	}
 
 	signature, err := s.generateSignature(signedDate, signParts, request)
 	if err != nil {
